@@ -1,0 +1,849 @@
+// ============================================================================
+// PB SCHOOL ROUTINE - COMPLETE CORE WORKFLOW & STORAGE ENGINE
+// ============================================================================
+
+export type DayOfWeek = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat';
+export type SchoolType = 'Primary' | 'Upper Primary' | 'Secondary' | 'Higher';
+export type TeacherRole = 'HT' | 'AT' | 'TIC' | 'PARA TEACHER' | 'PART TIMER';
+export type HSStream = 'Science' | 'Bio-Science' | 'Arts' | 'Commerce';
+
+export const ALL_DAYS: DayOfWeek[] = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+export const HS_STREAMS: HSStream[] = ['Science', 'Bio-Science', 'Arts', 'Commerce'];
+
+export interface SubjectAllocation {
+  subjectName: string;
+  weeklyPeriods: number;
+  beforeTiffinPreferred?: boolean;
+  isActivity?: boolean; // Sports, Computer, Drawing (Classes V-X)
+}
+
+export interface ClassConfig {
+  id: string;
+  className: string; // e.g. "PP", "I".."XII"
+  stream?: HSStream; // Used for XI & XII
+  sections: string[]; // Individual sections per class/stream
+  subjects: SubjectAllocation[];
+}
+
+export interface HSJointClassConfig {
+  id: string;
+  className: 'XI' | 'XII';
+  subjectName: string;
+  label: string; // e.g. "Common Bangla/English", "Science + Bio-Science Joint", "Arts + Bio-Science Joint"
+  sharedStreams: HSStream[];
+  runAsParallelWhenSeparate?: HSStream[];
+}
+
+export interface SchoolProfile {
+  schoolName: string; // Large at very top of header
+  headTeacherName: string; // Shown in header
+  gmailId: string; // Optional Gmail ID for Google Drive backup/restore
+  autoDriveBackup: boolean;
+  lastDriveBackupAt?: string;
+  schoolType: SchoolType;
+  periodsPerDay: number;
+  tiffinAfterPeriod: number;
+  classConfigs: ClassConfig[];
+  hsJointConfigs: HSJointClassConfig[];
+}
+
+export interface Teacher {
+  id: string;
+  name: string;
+  role: TeacherRole;
+  // Working days selector for BOTH PART TIMER and PARA TEACHER (defaults to Mon-Sat)
+  workingDays: DayOfWeek[];
+  // Primary school: up to 3 preferred subjects
+  primaryPreferredSubjects: string[];
+  // Upper Primary / Secondary / Higher: appointment subject & related/stream subjects
+  appointmentSubject: string;
+  relatedSubjects: string[];
+  stream?: HSStream | 'General';
+}
+
+export interface RoutineSlot {
+  id: string;
+  day: DayOfWeek;
+  period: number; // 1..periodsPerDay
+  className: string;
+  section: string;
+  stream?: HSStream;
+  subject: string;
+  teacherId: string;
+  locked: boolean;
+  jointGroupKey?: string; // Connects shared XI-XII slots across streams
+}
+
+export type TeacherDailyAvailability =
+  | { kind: 'PRESENT' }
+  | { kind: 'FULL_ABSENT' }
+  | { kind: 'ON_DUTY'; periods?: number[] } // undefined = full day On Duty
+  | { kind: 'PARTIAL_UNAVAILABLE'; unavailablePeriods: number[] };
+
+export interface PeriodDismissalRule {
+  id: string;
+  className: string;
+  section: string;
+  stream?: HSStream;
+  dismissAfterPeriod: number; // Periods > dismissAfterPeriod are dismissed/off
+}
+
+export interface MergeClassConfig {
+  id: string;
+  title: string;
+  targets: { className: string; section: string; stream?: HSStream }[];
+  governingTarget: { className: string; section: string; stream?: HSStream };
+}
+
+export interface ProxyAssignment {
+  slotId: string;
+  originalTeacherId: string;
+  proxyTeacherId: string;
+  period: number;
+  className: string;
+  section: string;
+  stream?: HSStream;
+  subject: string;
+}
+
+export interface DailyOverrides {
+  dateISO: string; // YYYY-MM-DD (auto-clears when date changes; base routine untouched)
+  teacherAvailability: Record<string, TeacherDailyAvailability>;
+  fullClassesOff: string[];
+  sectionsOff: { className: string; section: string; stream?: HSStream }[];
+  periodDismissals: PeriodDismissalRule[];
+  mergedClasses: MergeClassConfig[];
+  proxyAssignments: ProxyAssignment[];
+  earlyLeaveSwaps: {
+    id: string;
+    departingTeacherId: string;
+    partnerTeacherId: string;
+    departingSlotId: string;
+    partnerSlotId: string;
+    extremeOverrideUsed?: boolean;
+  }[];
+}
+
+export interface AbsentHistoryEntry {
+  id: string;
+  dateISO: string; // YYYY-MM-DD
+  monthKey: string; // YYYY-MM
+  teacherId: string;
+  teacherName: string;
+}
+
+export interface AppDatabaseState {
+  profile: SchoolProfile;
+  customSubjects: string[];
+  teachers: Teacher[];
+  baseRoutine: RoutineSlot[]; // Permanent weekly routine ("mul" routine)
+  dailyOverrides: DailyOverrides;
+  absentHistory: AbsentHistoryEntry[]; // Strictly FULL_ABSENT only
+}
+
+// ============================================================================
+// 1. DEFAULT INITIAL DATA BY SCHOOL TYPE
+// ============================================================================
+export function createDefaultClassConfigs(schoolType: SchoolType): ClassConfig[] {
+  const basePrimary: ClassConfig[] = ['PP', 'I', 'II', 'III', 'IV'].map((cls, idx) => ({
+    id: `cls-${cls}`,
+    className: cls,
+    sections: idx === 0 ? ['A'] : ['A', 'B'],
+    subjects: [
+      { subjectName: 'Bengali', weeklyPeriods: 6, beforeTiffinPreferred: true },
+      { subjectName: 'English', weeklyPeriods: 6, beforeTiffinPreferred: true },
+      { subjectName: 'Mathematics', weeklyPeriods: 6, beforeTiffinPreferred: true },
+      { subjectName: 'Health & Physical Education', weeklyPeriods: 3, isActivity: true },
+      { subjectName: 'Art & Craft', weeklyPeriods: 3, isActivity: true }
+    ]
+  }));
+
+  const upperSecClasses: ClassConfig[] = ['V', 'VI', 'VII', 'VIII', 'IX', 'X'].map((cls) => ({
+    id: `cls-${cls}`,
+    className: cls,
+    sections: ['A', 'B'],
+    subjects: [
+      { subjectName: 'Bengali', weeklyPeriods: 5, beforeTiffinPreferred: true },
+      { subjectName: 'English', weeklyPeriods: 5, beforeTiffinPreferred: true },
+      { subjectName: 'Mathematics', weeklyPeriods: 5, beforeTiffinPreferred: true },
+      { subjectName: 'Physical Science', weeklyPeriods: 4, beforeTiffinPreferred: true },
+      { subjectName: 'Life Science', weeklyPeriods: 4 },
+      { subjectName: 'History', weeklyPeriods: 3 },
+      { subjectName: 'Geography', weeklyPeriods: 3 },
+      { subjectName: 'Computer', weeklyPeriods: 1, isActivity: true },
+      { subjectName: 'Sports', weeklyPeriods: 1, isActivity: true },
+      { subjectName: 'Drawing', weeklyPeriods: 1, isActivity: true }
+    ]
+  }));
+
+  const higherConfigs: ClassConfig[] = [];
+  for (const cls of ['XI', 'XII']) {
+    for (const stream of HS_STREAMS) {
+      const streamSubjects: SubjectAllocation[] =
+        stream === 'Science'
+          ? [
+              { subjectName: 'Bengali', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'English', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'Physics', weeklyPeriods: 6, beforeTiffinPreferred: true },
+              { subjectName: 'Chemistry', weeklyPeriods: 6 },
+              { subjectName: 'Mathematics', weeklyPeriods: 6 }
+            ]
+          : stream === 'Bio-Science'
+          ? [
+              { subjectName: 'Bengali', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'English', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'Physics', weeklyPeriods: 5, beforeTiffinPreferred: true },
+              { subjectName: 'Chemistry', weeklyPeriods: 5 },
+              { subjectName: 'Biological Sciences', weeklyPeriods: 6 },
+              { subjectName: 'Nutrition', weeklyPeriods: 3 }
+            ]
+          : stream === 'Arts'
+          ? [
+              { subjectName: 'Bengali', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'English', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'History', weeklyPeriods: 5 },
+              { subjectName: 'Geography', weeklyPeriods: 5 },
+              { subjectName: 'Political Science', weeklyPeriods: 5 },
+              { subjectName: 'Nutrition', weeklyPeriods: 3 }
+            ]
+          : [
+              { subjectName: 'Bengali', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'English', weeklyPeriods: 4, beforeTiffinPreferred: true },
+              { subjectName: 'Accountancy', weeklyPeriods: 6 },
+              { subjectName: 'Business Studies', weeklyPeriods: 5 },
+              { subjectName: 'Costing & Taxation', weeklyPeriods: 5 }
+            ];
+
+      higherConfigs.push({
+        id: `cls-${cls}-${stream}`,
+        className: cls,
+        stream,
+        sections: ['A'],
+        subjects: streamSubjects
+      });
+    }
+  }
+
+  if (schoolType === 'Primary') return basePrimary;
+  if (schoolType === 'Upper Primary') return upperSecClasses.filter((c) => ['V', 'VI', 'VII', 'VIII'].includes(c.className));
+  if (schoolType === 'Secondary') return upperSecClasses;
+  return [...upperSecClasses, ...higherConfigs];
+}
+
+export function createInitialDatabaseState(todayISO: string): AppDatabaseState {
+  return {
+    profile: {
+      schoolName: 'Adarsha Vidyalaya High School',
+      headTeacherName: 'Sri Subrata Chatterjee',
+      gmailId: '',
+      autoDriveBackup: false,
+      schoolType: 'Higher',
+      periodsPerDay: 7,
+      tiffinAfterPeriod: 4,
+      classConfigs: createDefaultClassConfigs('Higher'),
+      hsJointConfigs: [
+        {
+          id: 'hs-common-bn',
+          className: 'XI',
+          subjectName: 'Bengali',
+          label: 'Common Bengali (All Streams)',
+          sharedStreams: ['Science', 'Bio-Science', 'Arts', 'Commerce']
+        },
+        {
+          id: 'hs-common-en',
+          className: 'XI',
+          subjectName: 'English',
+          label: 'Common English (All Streams)',
+          sharedStreams: ['Science', 'Bio-Science', 'Arts', 'Commerce']
+        },
+        {
+          id: 'hs-sci-bio-phy',
+          className: 'XI',
+          subjectName: 'Physics',
+          label: 'Science + Bio-Science Joint (Physics)',
+          sharedStreams: ['Science', 'Bio-Science']
+        },
+        {
+          id: 'hs-arts-bio-nutr',
+          className: 'XI',
+          subjectName: 'Nutrition',
+          label: 'Arts + Bio-Science Joint (Nutrition)',
+          sharedStreams: ['Arts', 'Bio-Science']
+        }
+      ]
+    },
+    customSubjects: ['Environmental Studies', 'Sanskrit', 'Philosophy'],
+    teachers: [
+      {
+        id: 't-1',
+        name: 'Sri Subrata Chatterjee',
+        role: 'HT',
+        workingDays: [...ALL_DAYS],
+        primaryPreferredSubjects: [],
+        appointmentSubject: 'Bengali',
+        relatedSubjects: ['History'],
+        stream: 'Arts'
+      },
+      {
+        id: 't-2',
+        name: 'Smt. Ananya Roy',
+        role: 'AT',
+        workingDays: [...ALL_DAYS],
+        primaryPreferredSubjects: [],
+        appointmentSubject: 'English',
+        relatedSubjects: ['Bengali'],
+        stream: 'Arts'
+      },
+      {
+        id: 't-3',
+        name: 'Sri Debashis Sen',
+        role: 'AT',
+        workingDays: [...ALL_DAYS],
+        primaryPreferredSubjects: [],
+        appointmentSubject: 'Mathematics',
+        relatedSubjects: ['Physics'],
+        stream: 'Science'
+      },
+      {
+        id: 't-4',
+        name: 'Smt. Mousumi Das',
+        role: 'PARA TEACHER',
+        workingDays: [...ALL_DAYS],
+        primaryPreferredSubjects: [],
+        appointmentSubject: 'Biological Sciences',
+        relatedSubjects: ['Nutrition', 'Life Science'],
+        stream: 'Bio-Science'
+      },
+      {
+        id: 't-5',
+        name: 'Sri Pradip Mondal',
+        role: 'PART TIMER',
+        workingDays: ['Mon', 'Wed', 'Fri'],
+        primaryPreferredSubjects: [],
+        appointmentSubject: 'Computer',
+        relatedSubjects: ['Sports'],
+        stream: 'General'
+      }
+    ],
+    baseRoutine: [],
+    dailyOverrides: {
+      dateISO: todayISO,
+      teacherAvailability: {},
+      fullClassesOff: [],
+      sectionsOff: [],
+      periodDismissals: [],
+      mergedClasses: [],
+      proxyAssignments: [],
+      earlyLeaveSwaps: []
+    },
+    absentHistory: []
+  };
+}
+
+// ============================================================================
+// 2. MAX-2-CONSECUTIVE RULE (ALLOWED ONLY IN EXTREME CONDITIONS)
+// ============================================================================
+export interface ConsecutiveCheckResult {
+  maxConsecutive: number;
+  exceedsTwo: boolean;
+  extremeConditionRequired: boolean;
+  warningText?: string;
+}
+
+export function evaluateConsecutivePeriods(
+  assignedPeriods: number[],
+  newPeriod: number,
+  periodsPerDay: number
+): ConsecutiveCheckResult {
+  const periodSet = new Set<number>([...assignedPeriods, newPeriod]);
+  let run = 0;
+  let maxConsecutive = 0;
+
+  for (let p = 1; p <= periodsPerDay; p++) {
+    if (periodSet.has(p)) {
+      run += 1;
+      if (run > maxConsecutive) maxConsecutive = run;
+    } else {
+      run = 0;
+    }
+  }
+
+  const exceedsTwo = maxConsecutive > 2;
+  return {
+    maxConsecutive,
+    exceedsTwo,
+    extremeConditionRequired: exceedsTwo,
+    warningText: exceedsTwo
+      ? `Por-por ${maxConsecutive} period hocche (Max 2 allowed). Shudhu extreme condition-e override kora jabe.`
+      : undefined
+  };
+}
+
+// ============================================================================
+// 3. ELIGIBILITY, SUBJECT FIT & WORKLOAD HELPERS (AUTO, MANUAL & PROXY)
+// ============================================================================
+export function isTeacherEligibleForSubject(
+  teacher: Teacher,
+  subject: string,
+  className: string,
+  stream?: HSStream
+): { exactMatch: boolean; fallbackMatch: boolean } {
+  if (['PP', 'I', 'II', 'III', 'IV'].includes(className)) {
+    const matched = teacher.primaryPreferredSubjects.slice(0, 3).includes(subject);
+    return { exactMatch: matched, fallbackMatch: false };
+  }
+
+  if (teacher.appointmentSubject === subject) {
+    return { exactMatch: true, fallbackMatch: true };
+  }
+
+  const streamCompatible =
+    !stream || !teacher.stream || teacher.stream === 'General' || teacher.stream === stream;
+
+  const inRelated = teacher.relatedSubjects.includes(subject);
+  const fallbackMatch =
+    inRelated &&
+    (streamCompatible || ['V', 'VI', 'VII', 'VIII'].includes(className));
+
+  return { exactMatch: false, fallbackMatch };
+}
+
+export function getTeacherPeriodsOnDay(
+  slots: RoutineSlot[],
+  day: DayOfWeek,
+  teacherId: string
+): number[] {
+  return slots
+    .filter((s) => s.day === day && s.teacherId === teacherId)
+    .map((s) => s.period)
+    .sort((a, b) => a - b);
+}
+
+// ============================================================================
+// 4. AUTO ROUTINE GENERATOR (BALANCED WORKLOAD, XI-XII STREAMS & MAX-2 RULE)
+// ============================================================================
+export function generateBalancedBaseRoutine(
+  profile: SchoolProfile,
+  teachers: Teacher[],
+  existingRoutine: RoutineSlot[],
+  keepLockedSlots: boolean
+): RoutineSlot[] {
+  const lockedSlots = keepLockedSlots
+    ? existingRoutine.filter((s) => s.locked)
+    : [];
+
+  const result: RoutineSlot[] = [...lockedSlots];
+  const weeklyLoad: Record<string, number> = {};
+  const dailyLoad: Record<string, number> = {}; // `${teacherId}-${day}`
+
+  for (const t of teachers) {
+    weeklyLoad[t.id] = 0;
+    for (const d of ALL_DAYS) {
+      dailyLoad[`${t.id}-${d}`] = 0;
+    }
+  }
+
+  for (const s of lockedSlots) {
+    weeklyLoad[s.teacherId] = (weeklyLoad[s.teacherId] ?? 0) + 1;
+    dailyLoad[`${s.teacherId}-${s.day}`] = (dailyLoad[`${s.teacherId}-${s.day}`] ?? 0) + 1;
+  }
+
+  const isOccupied = (day: DayOfWeek, period: number, teacherId: string) =>
+    result.some((s) => s.day === day && s.period === period && s.teacherId === teacherId);
+
+  const hasSlotAlready = (
+    day: DayOfWeek,
+    period: number,
+    className: string,
+    section: string,
+    stream?: HSStream
+  ) =>
+    result.some(
+      (s) =>
+        s.day === day &&
+        s.period === period &&
+        s.className === className &&
+        s.section === section &&
+        s.stream === stream
+    );
+
+  // Build subject pool per class/stream
+  for (const cfg of profile.classConfigs) {
+    for (const section of cfg.sections) {
+      const subjectQueue: string[] = [];
+      for (const subj of cfg.subjects) {
+        for (let i = 0; i < subj.weeklyPeriods; i++) {
+          subjectQueue.push(subj.subjectName);
+        }
+      }
+
+      // Rotate subjects across days so daily patterns vary
+      let queueIdx = 0;
+      const totalSlots = ALL_DAYS.length * profile.periodsPerDay;
+
+      for (let step = 0; step < totalSlots; step++) {
+        const dayIdx = step % ALL_DAYS.length;
+        const day = ALL_DAYS[dayIdx];
+        const period = Math.floor(step / ALL_DAYS.length) + 1;
+
+        if (hasSlotAlready(day, period, cfg.className, section, cfg.stream)) {
+          continue;
+        }
+
+        // Check if Class XI/XII has a configured joint subject for this class & stream
+        let chosenSubject = subjectQueue[queueIdx % Math.max(1, subjectQueue.length)] ?? 'General';
+        queueIdx++;
+
+        // Prefer core subjects before tiffin
+        if (period <= profile.tiffinAfterPeriod) {
+          const coreCandidate = cfg.subjects.find(
+            (sub) => sub.beforeTiffinPreferred && subjectQueue.includes(sub.subjectName)
+          );
+          if (coreCandidate) {
+            chosenSubject = coreCandidate.subjectName;
+          }
+        }
+
+        // Check if another stream already placed a joint class at (day, period, className, chosenSubject)
+        let chosenTeacherId = '';
+        let jointGroupKey: string | undefined;
+
+        if (cfg.className === 'XI' || cfg.className === 'XII') {
+          const jointRule = profile.hsJointConfigs.find(
+            (r) =>
+              r.className === cfg.className &&
+              r.subjectName === chosenSubject &&
+              (!cfg.stream || r.sharedStreams.includes(cfg.stream))
+          );
+
+          if (jointRule) {
+            const existingJoint = result.find(
+              (s) =>
+                s.day === day &&
+                s.period === period &&
+                s.className === cfg.className &&
+                s.subject === chosenSubject &&
+                s.stream &&
+                jointRule.sharedStreams.includes(s.stream)
+            );
+            if (existingJoint) {
+              chosenTeacherId = existingJoint.teacherId;
+              jointGroupKey = existingJoint.jointGroupKey ?? `joint-${day}-${period}-${cfg.className}-${chosenSubject}`;
+              existingJoint.jointGroupKey = jointGroupKey;
+            } else {
+              jointGroupKey = `joint-${day}-${period}-${cfg.className}-${chosenSubject}`;
+            }
+          }
+        }
+
+        if (!chosenTeacherId) {
+          // Rank eligible teachers by lowest daily + weekly workload & max-2-consecutive rule
+          const candidates = teachers
+            .filter((t) => {
+              if (
+                (t.role === 'PART TIMER' || t.role === 'PARA TEACHER') &&
+                !t.workingDays.includes(day)
+              ) {
+                return false;
+              }
+              if (isOccupied(day, period, t.id)) return false;
+              const fit = isTeacherEligibleForSubject(t, chosenSubject, cfg.className, cfg.stream);
+              return fit.exactMatch || fit.fallbackMatch;
+            })
+            .sort((a, b) => {
+              const aPeriods = getTeacherPeriodsOnDay(result, day, a.id);
+              const bPeriods = getTeacherPeriodsOnDay(result, day, b.id);
+              const aConsec = evaluateConsecutivePeriods(aPeriods, period, profile.periodsPerDay);
+              const bConsec = evaluateConsecutivePeriods(bPeriods, period, profile.periodsPerDay);
+
+              // Strongly avoid >2 consecutive unless extreme condition forces it
+              if (aConsec.exceedsTwo !== bConsec.exceedsTwo) {
+                return aConsec.exceedsTwo ? 1 : -1;
+              }
+
+              const aScore = (dailyLoad[`${a.id}-${day}`] ?? 0) * 10 + (weeklyLoad[a.id] ?? 0);
+              const bScore = (dailyLoad[`${b.id}-${day}`] ?? 0) * 10 + (weeklyLoad[b.id] ?? 0);
+              return aScore - bScore;
+            });
+
+          const selected = candidates[0] ?? teachers[0];
+          if (selected) {
+            chosenTeacherId = selected.id;
+          }
+        }
+
+        if (chosenTeacherId) {
+          result.push({
+            id: `slot-${day}-${period}-${cfg.className}-${cfg.stream ?? 'STD'}-${section}`,
+            day,
+            period,
+            className: cfg.className,
+            section,
+            stream: cfg.stream,
+            subject: chosenSubject,
+            teacherId: chosenTeacherId,
+            locked: false,
+            jointGroupKey
+          });
+          weeklyLoad[chosenTeacherId] = (weeklyLoad[chosenTeacherId] ?? 0) + 1;
+          dailyLoad[`${chosenTeacherId}-${day}`] = (dailyLoad[`${chosenTeacherId}-${day}`] ?? 0) + 1;
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+// ============================================================================
+// 5. MERGE CLASS RECOMMENDATION ENGINE
+// ============================================================================
+export function getRecommendedMergeGoverningTarget(
+  daySlots: RoutineSlot[],
+  targets: { className: string; section: string; stream?: HSStream }[]
+): {
+  recommended: { className: string; section: string; stream?: HSStream };
+  explanation: string;
+} {
+  const teacherCountMap: Record<string, number> = {};
+  for (const s of daySlots) {
+    teacherCountMap[s.teacherId] = (teacherCountMap[s.teacherId] ?? 0) + 1;
+  }
+
+  let best = targets[0];
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const tgt of targets) {
+    const matchingSlots = daySlots.filter(
+      (s) =>
+        s.className === tgt.className &&
+        s.section === tgt.section &&
+        s.stream === tgt.stream
+    );
+    const avgLoad =
+      matchingSlots.length > 0
+        ? matchingSlots.reduce((acc, s) => acc + (teacherCountMap[s.teacherId] ?? 0), 0) /
+          matchingSlots.length
+        : 0;
+
+    if (avgLoad < bestScore) {
+      bestScore = avgLoad;
+      best = tgt;
+    }
+  }
+
+  return {
+    recommended: best,
+    explanation: `${best.className}${best.stream ? ` (${best.stream})` : ''}-${best.section} routine chosen for balanced teacher workload.`
+  };
+}
+
+// ============================================================================
+// 6. EARLY LEAVE / CONTINUOUS CLASS SWAP HELPER
+// ============================================================================
+export interface EarlyLeaveSwapSuggestion {
+  departingSlot: RoutineSlot;
+  partnerSlot: RoutineSlot;
+  partnerTeacher: Teacher;
+  extremeConditionRequired: boolean;
+  reason: string;
+}
+
+export function findEarlyLeaveSwapSuggestions(
+  todaySlots: RoutineSlot[],
+  teachers: Teacher[],
+  departingTeacherId: string,
+  periodsPerDay: number
+): EarlyLeaveSwapSuggestion[] {
+  const teacherSlots = todaySlots
+    .filter((s) => s.teacherId === departingTeacherId)
+    .sort((a, b) => a.period - b.period);
+
+  if (teacherSlots.length < 2) return [];
+
+  const lastSlot = teacherSlots[teacherSlots.length - 1];
+  const earlierPeriods = Array.from({ length: lastSlot.period - 1 }, (_, i) => i + 1).filter(
+    (p) => !teacherSlots.some((ts) => ts.period === p)
+  );
+
+  const suggestions: EarlyLeaveSwapSuggestion[] = [];
+
+  for (const earlierPeriod of earlierPeriods) {
+    const partnerSlot = todaySlots.find(
+      (s) => s.period === earlierPeriod && s.teacherId !== departingTeacherId
+    );
+    if (!partnerSlot) continue;
+
+    const partnerTeacher = teachers.find((t) => t.id === partnerSlot.teacherId);
+    if (!partnerTeacher) continue;
+
+    // Check if departingTeacher has no clash at earlierPeriod and partnerTeacher has no clash at lastSlot.period
+    const depClash = todaySlots.some(
+      (s) => s.period === earlierPeriod && s.teacherId === departingTeacherId
+    );
+    const partClash = todaySlots.some(
+      (s) => s.period === lastSlot.period && s.teacherId === partnerTeacher.id
+    );
+    if (depClash || partClash) continue;
+
+    const depRemainingPeriods = teacherSlots
+      .filter((s) => s.id !== lastSlot.id)
+      .map((s) => s.period);
+    const depConsec = evaluateConsecutivePeriods(
+      depRemainingPeriods,
+      earlierPeriod,
+      periodsPerDay
+    );
+
+    const partRemainingPeriods = todaySlots
+      .filter((s) => s.teacherId === partnerTeacher.id && s.id !== partnerSlot.id)
+      .map((s) => s.period);
+    const partConsec = evaluateConsecutivePeriods(
+      partRemainingPeriods,
+      lastSlot.period,
+      periodsPerDay
+    );
+
+    suggestions.push({
+      departingSlot: lastSlot,
+      partnerSlot,
+      partnerTeacher,
+      extremeConditionRequired: depConsec.exceedsTwo || partConsec.exceedsTwo,
+      reason: `Swap P${lastSlot.period} (${lastSlot.className}-${lastSlot.section}) with ${partnerTeacher.name}'s P${earlierPeriod} (${partnerSlot.className}-${partnerSlot.section})`
+    });
+  }
+
+  return suggestions;
+}
+
+// ============================================================================
+// 7. LIVE DAILY WORKLOAD, RED/GREEN PROXY & CANDIDATE PERIOD VIEW
+// ============================================================================
+export function computeDailyOperationalView(
+  state: AppDatabaseState,
+  day: DayOfWeek,
+  selectedDateISO: string
+) {
+  // Auto-clear daily overrides when selectedDateISO changes (baseRoutine untouched)
+  const overrides: DailyOverrides =
+    state.dailyOverrides.dateISO === selectedDateISO
+      ? state.dailyOverrides
+      : {
+          dateISO: selectedDateISO,
+          teacherAvailability: {},
+          fullClassesOff: [],
+          sectionsOff: [],
+          periodDismissals: [],
+          mergedClasses: [],
+          proxyAssignments: [],
+          earlyLeaveSwaps: []
+        };
+
+  // Start with baseRoutine for the day
+  let workingSlots = state.baseRoutine.filter((s) => s.day === day);
+
+  // Apply Class Off, Section Off, Period-Wise Dismissal, and Merge Class
+  workingSlots = workingSlots.filter((slot) => {
+    if (overrides.fullClassesOff.includes(slot.className)) return false;
+
+    if (
+      overrides.sectionsOff.some(
+        (sec) =>
+          sec.className === slot.className &&
+          sec.section === slot.section &&
+          sec.stream === slot.stream
+      )
+    ) {
+      return false;
+    }
+
+    const dismissal = overrides.periodDismissals.find(
+      (d) =>
+        d.className === slot.className &&
+        d.section === slot.section &&
+        d.stream === slot.stream
+    );
+    if (dismissal && slot.period > dismissal.dismissAfterPeriod) {
+      return false;
+    }
+
+    const mergeRule = overrides.mergedClasses.find((m) =>
+      m.targets.some(
+        (t) =>
+          t.className === slot.className &&
+          t.section === slot.section &&
+          t.stream === slot.stream
+      )
+    );
+    if (mergeRule) {
+      const gov = mergeRule.governingTarget;
+      return (
+        gov.className === slot.className &&
+        gov.section === slot.section &&
+        gov.stream === slot.stream
+      );
+    }
+
+    return true;
+  });
+
+  // Apply Early Leave Swaps for today
+  for (const swap of overrides.earlyLeaveSwaps) {
+    const depSlot = workingSlots.find((s) => s.id === swap.departingSlotId);
+    const partSlot = workingSlots.find((s) => s.id === swap.partnerSlotId);
+    if (depSlot && partSlot) {
+      const tempPeriod = depSlot.period;
+      depSlot.period = partSlot.period;
+      partSlot.period = tempPeriod;
+    }
+  }
+
+  // Classify uncovered slots into RED (needs proxy) vs GREEN (proxy assigned)
+  const redBoxes: RoutineSlot[] = [];
+  const greenBoxes: { slot: RoutineSlot; proxyTeacher: Teacher }[] = [];
+
+  for (const slot of workingSlots) {
+    const avail = overrides.teacherAvailability[slot.teacherId] ?? { kind: 'PRESENT' };
+    const isUnavailable =
+      avail.kind === 'FULL_ABSENT' ||
+      (avail.kind === 'ON_DUTY' && (!avail.periods || avail.periods.includes(slot.period))) ||
+      (avail.kind === 'PARTIAL_UNAVAILABLE' && avail.unavailablePeriods.includes(slot.period));
+
+    if (isUnavailable) {
+      const proxyRec = overrides.proxyAssignments.find((p) => p.slotId === slot.id);
+      const proxyTeacher = proxyRec
+        ? state.teachers.find((t) => t.id === proxyRec.proxyTeacherId)
+        : undefined;
+
+      if (proxyTeacher) {
+        greenBoxes.push({ slot, proxyTeacher });
+      } else {
+        redBoxes.push(slot);
+      }
+    }
+  }
+
+  // Build teacher-wise live routine & today's periods (for instant preview during proxy assignment)
+  const teacherSummaries = state.teachers.map((teacher) => {
+    const avail = overrides.teacherAvailability[teacher.id] ?? { kind: 'PRESENT' };
+    const attendsToday =
+      !(teacher.role === 'PART TIMER' || teacher.role === 'PARA TEACHER') ||
+      teacher.workingDays.includes(day);
+
+    const regularSlots = workingSlots.filter((s) => {
+      if (s.teacherId !== teacher.id) return false;
+      if (avail.kind === 'FULL_ABSENT') return false;
+      if (avail.kind === 'ON_DUTY' && (!avail.periods || avail.periods.includes(s.period))) {
+        return false;
+      }
+      if (
+        avail.kind === 'PARTIAL_UNAVAILABLE' &&
+        avail.unavailablePeriods.includes(s.period)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const assignedProxies = greenBoxes
+      .filter((g) => g.proxyTeacher.id ===
