@@ -1,0 +1,15 @@
+{
+  "appId": "com.pbschool.routine",
+  "appName": "PB School Routine",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#f8fafc"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchAutoHide": true,
+      "backgroundColor": "#1e1b4b"
+    }
+  }
+}
